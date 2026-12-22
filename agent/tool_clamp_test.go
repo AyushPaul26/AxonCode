@@ -103,3 +103,61 @@ func TestClampTurnToolOutput_SmallPassthrough(t *testing.T) {
 		t.Fatalf("spent 应累加为 %d,got %d", len(in), spent)
 	}
 }
+
+func TestClampToolOutput_RepairsInvalidBytesWithoutLosingText(t *testing.T) {
+	for _, in := range []string{
+		"before \xff after",
+		"before \xff after " + strings.Repeat("word ", maxToolOutputBytes),
+	} {
+		got := clampToolOutput("Read", in)
+		if !utf8.ValidString(got) || !strings.Contains(got, "before � after") {
+			t.Fatalf("valid text after an invalid byte was lost: %q", got[:min(len(got), 80)])
+		}
+		if len(got) > maxToolOutputBytes {
+			t.Fatalf("result including notice exceeds cap: %d", len(got))
+		}
+	}
+}
+
+func TestClampToolOutput_ClampingTwiceDoesNotAppendAnotherNotice(t *testing.T) {
+	in := strings.Repeat("word ", maxToolOutputBytes)
+	first := clampToolOutput("Read", in)
+	if len(first) > maxToolOutputBytes {
+		t.Fatalf("result including notice exceeds cap: %d", len(first))
+	}
+	if again := clampToolOutput("Read", first); again != first {
+		t.Fatal("already-clamped output changed")
+	}
+}
+
+func TestClampTurnToolOutput_RepairsAndCountsReturnedBytes(t *testing.T) {
+	for _, remaining := range []int{4096, 30, 1} {
+		spent := maxToolOutputBytesPerTurn - remaining
+		before := spent
+		in := "before \xff after " + strings.Repeat("word ", 1000)
+		got := clampTurnToolOutput("Read", in, &spent)
+		if !utf8.ValidString(got) || len(got) > remaining || spent-before != len(got) {
+			t.Fatalf("remaining=%d: returned=%d, charged=%d, valid=%v", remaining, len(got), spent-before, utf8.ValidString(got))
+		}
+		if remaining == 4096 && !strings.Contains(got, "before � after") {
+			t.Fatal("valid text after an invalid byte was lost")
+		}
+	}
+}
+
+func TestClampTurnToolOutput_RepairsSmallInvalidResult(t *testing.T) {
+	spent := 0
+	got := clampTurnToolOutput("Read", "before \xff after", &spent)
+	if got != "before � after" || spent != len(got) {
+		t.Fatalf("got %q, charged %d", got, spent)
+	}
+}
+
+func BenchmarkClampToolOutput_InvalidUTF8(b *testing.B) {
+	in := strings.Repeat("word ", 10000) + "\xff after " + strings.Repeat("word ", 20000)
+	b.SetBytes(int64(len(in)))
+	b.ReportAllocs()
+	for range b.N {
+		_ = clampToolOutput("Read", in)
+	}
+}

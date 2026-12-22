@@ -29,19 +29,35 @@ const (
 // 先剥掉 base64 二进制 blob(替换为占位符),再对剩余文本做总字节上限截断。
 // name 仅用于占位 / 截断说明,方便模型理解发生了什么、如何缩小范围重试。
 func clampToolOutput(name, out string) string {
-	out = stripBase64Blobs(out)
+	out = stripBase64Blobs(strings.ToValidUTF8(out, "�"))
 	if len(out) <= maxToolOutputBytes {
 		return out
 	}
-	b := []byte(out)[:maxToolOutputBytes]
-	// 回退到合法 UTF-8 边界,避免截出半个多字节字符(gob 持久化没事,但发给 API 会乱码 / 被拒)。
-	for len(b) > 0 && !utf8.Valid(b) {
-		b = b[:len(b)-1]
+	name = utf8Prefix(strings.ToValidUTF8(name, "�"), 128)
+	notice := func(n int) string {
+		return fmt.Sprintf(
+			"\n\n[…%s 返回 %d 字节,已截断至 %d 字节,防止撑爆上下文。"+
+				"请缩小范围重试:读文件用 offset/limit 分页、grep 收窄匹配、命令只取必要输出。]",
+			name, len(out), n)
 	}
-	return string(b) + fmt.Sprintf(
-		"\n\n[…%s 返回 %d 字节,已截断至 %d 字节,防止撑爆上下文。"+
-			"请缩小范围重试:读文件用 offset/limit 分页、grep 收窄匹配、命令只取必要输出。]",
-		name, len(out), len(b))
+	// 先为说明预留空间,连同说明也不能超过单条上限。
+	kept := utf8Prefix(out, maxToolOutputBytes-len(notice(maxToolOutputBytes)))
+	return kept + notice(len(kept))
+}
+
+// utf8Prefix takes a byte-limited prefix of an already valid UTF-8 string.
+// Only the last rune can cross the boundary; no rescanning of the prefix.
+func utf8Prefix(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if limit >= len(s) {
+		return s
+	}
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit]
 }
 
 // clampTurnToolOutput 在 clampToolOutput(单条上限)之上再加一道「本轮合计上限」。
@@ -53,26 +69,31 @@ func clampTurnToolOutput(name, out string, spent *int) string {
 		return ""
 	}
 	remaining := maxToolOutputBytesPerTurn - *spent
+	name = utf8Prefix(strings.ToValidUTF8(name, "�"), 128)
 	if remaining <= 0 {
+		// Keep the existing short administrative placeholder for a discarded
+		// result; no tool payload is charged once the turn budget is exhausted.
 		return fmt.Sprintf(
 			"[本轮工具结果合计已达 %dKB 上限,%s 的结果未计入上下文。"+
 				"请减少单轮并发的工具调用、分多轮获取,或用更聚焦的查询缩小输出。]",
 			maxToolOutputBytesPerTurn/1024, name)
 	}
+	out = strings.ToValidUTF8(out, "�")
 	if len(out) <= remaining {
 		*spent += len(out)
 		return out
 	}
-	b := []byte(out)[:remaining]
-	// 回退到合法 UTF-8 边界,避免截出半个多字节字符(发给 API 会乱码 / 被拒)。
-	for len(b) > 0 && !utf8.Valid(b) {
-		b = b[:len(b)-1]
-	}
-	*spent += len(b)
-	return string(b) + fmt.Sprintf(
+	notice := fmt.Sprintf(
 		"\n\n[…本轮工具结果合计接近 %dKB 上限,%s 的结果被进一步截断。"+
 			"请分多轮获取或缩小范围重试。]",
 		maxToolOutputBytesPerTurn/1024, name)
+	if len(notice) > remaining {
+		// A tiny remainder may not fit the explanatory notice.
+		notice = utf8Prefix("[...]", remaining)
+	}
+	result := utf8Prefix(out, remaining-len(notice)) + notice
+	*spent += len(result)
+	return result
 }
 
 // stripBase64Blobs 把每一段足够长的连续 base64 字符串替换为简短占位符。
